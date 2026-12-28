@@ -1,0 +1,15 @@
+START
+initialize protocol=1 version=0.4.0 settings={"fps":60,"maxDimension":1024}
+pageOpened page=preview tab=2 document=1 size=460x716
+documentOpened id=1 revision=3 path=Some("/tmp/winc-exp-render/workspace/phase2/multipass.glsl") len=402
+compiled pass=0 file=Some("/tmp/winc-exp-render/workspace/phase2/multipass.glsl") lines=47 in 251.6 ms
+compiled pass=1 file=Some("/tmp/winc-exp-render/workspace/phase2/uv-warp.glsl") lines=51 in 5.2 ms
+diagnostics doc=1 path=Some("/tmp/winc-exp-render/workspace/phase2/multipass.glsl") files=0 problems=0 compiled=true
+fps stats: 120 frames in 2717.1 ms (44.2 fps), interval_avg=22.79 ms, proc_avg=7.96 ms, gap_avg=14.37 ms, sleep_avg=11.55 ms, overhead_ewma=0.28 ms, bias=2.86 ms
+fps stats: 120 frames in 1999.6 ms (60.0 fps), interval_avg=16.80 ms, proc_avg=1.98 ms, gap_avg=14.47 ms, sleep_avg=11.54 ms, overhead_ewma=0.28 ms, bias=2.80 ms
+fps stats: 120 frames in 1999.5 ms (60.0 fps), interval_avg=16.80 ms, proc_avg=2.03 ms, gap_avg=14.40 ms, sleep_avg=11.57 ms, overhead_ewma=0.31 ms, bias=2.73 ms
+fps stats: 120 frames in 2000.2 ms (60.0 fps), interval_avg=16.81 ms, proc_avg=1.96 ms, gap_avg=14.47 ms, sleep_avg=11.55 ms, overhead_ewma=0.39 ms, bias=2.77 ms
+fps stats: 120 frames in 1999.5 ms (60.0 fps), interval_avg=16.80 ms, proc_avg=2.00 ms, gap_avg=14.45 ms, sleep_avg=11.58 ms, overhead_ewma=0.30 ms, bias=2.71 ms
+fps stats: 120 frames in 2000.8 ms (60.0 fps), interval_avg=16.81 ms, proc_avg=2.06 ms, gap_avg=14.39 ms, sleep_avg=11.58 ms, overhead_ewma=0.35 ms, bias=2.84 ms
+fps stats: 120 frames in 2000.4 ms (60.0 fps), interval_avg=16.81 ms, proc_avg=1.99 ms, gap_avg=14.48 ms, sleep_avg=11.59 ms, overhead_ewma=0.27 ms, bias=2.91 ms
+END

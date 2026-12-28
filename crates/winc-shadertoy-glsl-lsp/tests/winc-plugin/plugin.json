@@ -1,0 +1,20 @@
+{
+  "$schema": "https://winc.si/schema/plugin.schema.json",
+  "manifestVersion": 1,
+  "type": "declarative",
+  "id": "laevatain.shadertoy-lsp",
+  "name": "ShaderToy GLSL LSP",
+  "version": "0.1.0",
+  "winc": ">=0.4.0",
+  "description": "GLSL language server proxy for the ShaderToy plugin.",
+  "permissions": [{ "kind": "process", "command": "winc-shadertoy-glsl-lsp" }],
+  "contributes": {
+    "languageServers": [
+      {
+        "language": "glsl",
+        "command": "winc-shadertoy-glsl-lsp",
+        "env": { "GLSL_LSP_LOG": "/tmp/winc-exp-lsp-prod/glsl-lsp.log" }
+      }
+    ]
+  }
+}

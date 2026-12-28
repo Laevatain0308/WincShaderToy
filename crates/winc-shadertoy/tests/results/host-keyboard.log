@@ -1,0 +1,8 @@
+START
+initialize protocol=1 version=0.4.0 settings={"fps":60,"maxDimension":1024}
+pageOpened page=preview tab=4 document=1 size=569x716
+documentOpened id=1 revision=3 path=Some("/tmp/winc-exp-render/workspace/phase3/keyboard.glsl") len=3685
+compiled pass=0 file=Some("/tmp/winc-exp-render/workspace/phase3/keyboard.glsl") lines=181 in 361.7 ms
+diagnostics doc=1 path=Some("/tmp/winc-exp-render/workspace/phase3/keyboard.glsl") files=0 problems=0 compiled=true
+fps stats: 120 frames in 2277.5 ms (52.7 fps), interval_avg=19.05 ms, proc_avg=4.83 ms, gap_avg=13.63 ms, sleep_avg=10.87 ms, overhead_ewma=0.24 ms, bias=2.95 ms
+fps stats: 120 frames in 2000.0 ms (60.0 fps), interval_avg=16.81 ms, proc_avg=1.73 ms, gap_avg=14.79 ms, sleep_avg=11.78 ms, overhead_ewma=0.24 ms, bias=2.96 ms

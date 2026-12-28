@@ -1,0 +1,18 @@
+[package]
+name = "winc-shadertoy"
+version = "0.1.0"
+edition = "2024"
+description = "ShaderToy preview host process for the WincShaderToy plugin"
+license = "MIT"
+
+[[bin]]
+name = "winc-shadertoy"
+path = "src/main.rs"
+
+[dependencies]
+wgpu = { version = "31", features = ["spirv"] }
+glslang = "0.9"
+pollster = "0.4"
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+

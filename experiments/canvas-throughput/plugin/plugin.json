@@ -1,0 +1,22 @@
+{
+  "$schema": "https://winc.si/schema/plugin.schema.json",
+  "manifestVersion": 1,
+  "type": "code",
+  "id": "laevatain.shadertoy-exp3",
+  "name": "ShaderToy Exp3",
+  "version": "0.1.0",
+  "winc": ">=0.4.0",
+  "description": "Experiment: measure canvas frame throughput with a preview page.",
+  "permissions": [{ "kind": "process", "command": "python3" }],
+  "main": { "command": "python3 ${plugin:dir}/main.py" },
+  "contributes": {
+    "pages": [
+      {
+        "id": "preview",
+        "title": "ShaderToy Canvas",
+        "where": "preview",
+        "preview": { "languages": ["glsl"] }
+      }
+    ]
+  }
+}

@@ -1,0 +1,11 @@
+START
+initialize protocol=1 version=0.4.0 settings={"fps":60,"maxDimension":1024}
+pageOpened page=preview tab=2 document=1 size=460x716
+documentOpened id=1 revision=3 path=Some("/tmp/winc-exp-render/workspace/wave.glsl") len=433
+compiled doc=1 lines=31 in 252.2 ms
+diagnostics doc=1 path=/tmp/winc-exp-render/workspace/wave.glsl problems=0
+fps stats: 120 frames in 2159.2 ms (55.6 fps), interval_avg=18.10 ms, proc_avg=3.61 ms, gap_avg=13.81 ms, sleep_avg=11.20 ms, overhead_ewma=0.28 ms, bias=2.81 ms
+fps stats: 120 frames in 2000.4 ms (60.0 fps), interval_avg=16.81 ms, proc_avg=1.49 ms, gap_avg=14.89 ms, sleep_avg=11.98 ms, overhead_ewma=0.39 ms, bias=2.89 ms
+fps stats: 120 frames in 1999.6 ms (60.0 fps), interval_avg=16.80 ms, proc_avg=1.41 ms, gap_avg=15.05 ms, sleep_avg=12.08 ms, overhead_ewma=0.25 ms, bias=2.84 ms
+fps stats: 120 frames in 2000.3 ms (60.0 fps), interval_avg=16.81 ms, proc_avg=1.43 ms, gap_avg=15.04 ms, sleep_avg=12.18 ms, overhead_ewma=0.46 ms, bias=2.90 ms
+END

@@ -1,0 +1,58 @@
+{
+  "$schema": "https://winc.si/schema/plugin.schema.json",
+  "manifestVersion": 1,
+  "type": "code",
+  "id": "laevatain.shadertoy",
+  "name": "ShaderToy",
+  "version": "0.1.0",
+  "winc": ">=0.4.0",
+  "description": "Live ShaderToy preview with a GLSL language server.",
+  "permissions": [
+    { "kind": "process", "command": "${plugin:dir}/.winc-bin/winc-shadertoy" },
+    { "kind": "process", "command": "winc-shadertoy-glsl-lsp" },
+    { "kind": "file", "scope": "workspace" }
+  ],
+  "main": {
+    "command": "${plugin:dir}/.winc-bin/winc-shadertoy",
+    "documents": ["glsl"]
+  },
+  "contributes": {
+    "pages": [
+      {
+        "id": "preview",
+        "title": "ShaderToy Preview",
+        "where": "preview",
+        "preview": { "languages": ["glsl"] }
+      }
+    ],
+    "languageServers": [
+      {
+        "language": "glsl",
+        "command": "winc-shadertoy-glsl-lsp",
+        "versionArgs": ["--version"]
+      }
+    ],
+    "settings": [
+      {
+        "key": "maxDimension",
+        "title": "Max render dimension",
+        "description": "Longest side (in pixels) of the frames sent back to Winc. Smaller frames are upscaled by Winc.",
+        "type": "number",
+        "default": 1024,
+        "min": 128,
+        "max": 4096,
+        "integer": true
+      },
+      {
+        "key": "fps",
+        "title": "Preview frame rate",
+        "description": "Frame rate of the live preview.",
+        "type": "number",
+        "default": 60,
+        "min": 1,
+        "max": 120,
+        "integer": true
+      }
+    ]
+  }
+}

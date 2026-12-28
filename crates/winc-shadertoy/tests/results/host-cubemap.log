@@ -1,0 +1,8 @@
+START
+initialize protocol=1 version=0.4.0 settings={"fps":60,"maxDimension":1024}
+pageOpened page=preview tab=3 document=1 size=569x716
+documentOpened id=1 revision=3 path=Some("/tmp/winc-exp-render/workspace/phase3/cubemap.glsl") len=569
+compiled pass=0 file=Some("/tmp/winc-exp-render/workspace/phase3/cubemap.glsl") lines=58 in 332.2 ms
+diagnostics doc=1 path=Some("/tmp/winc-exp-render/workspace/phase3/cubemap.glsl") files=0 problems=0 compiled=true
+fps stats: 120 frames in 2241.7 ms (53.5 fps), interval_avg=18.79 ms, proc_avg=4.22 ms, gap_avg=14.04 ms, sleep_avg=11.50 ms, overhead_ewma=0.25 ms, bias=2.76 ms
+fps stats: 120 frames in 1998.3 ms (60.0 fps), interval_avg=16.79 ms, proc_avg=1.45 ms, gap_avg=14.98 ms, sleep_avg=12.41 ms, overhead_ewma=0.25 ms, bias=2.51 ms

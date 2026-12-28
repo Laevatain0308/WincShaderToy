@@ -1,0 +1,11 @@
+START
+initialized
+didOpen /Users/laevatain/Documents/Code/WincShaderToy/crates/glsl-lsp/tests/fixtures/broken.glsl lang=glsl version=1
+diagnostics /Users/laevatain/Documents/Code/WincShaderToy/crates/glsl-lsp/tests/fixtures/broken.glsl -> 5 items in 25.0 ms
+request textDocument/diagnostic -> ok=true (27.6 ms)
+build_analysis /Users/laevatain/Documents/Code/WincShaderToy/crates/glsl-lsp/tests/fixtures/broken.glsl in 148.4 ms (262 symbols)
+analyze /Users/laevatain/Documents/Code/WincShaderToy/crates/glsl-lsp/tests/fixtures/broken.glsl ok=true in 148.5 ms
+request textDocument/inlayHint -> ok=true (148.6 ms)
+request textDocument/semanticTokens/full -> ok=true (0.3 ms)
+request textDocument/documentSymbol -> ok=true (0.1 ms)
+request textDocument/foldingRange -> ok=true (0.0 ms)
