@@ -49,20 +49,23 @@ fn call_context(text: &str, pos: Position) -> Option<(ShaderPosition, u32)> {
 }
 
 pub fn signature_help(doc: &mut Doc, pos: Position) -> Option<SignatureHelp> {
-    let text = doc.text.clone();
+    let (name_pos, active, name) = {
+        let text = doc.text.as_str();
+        let (name_pos, active) = call_context(text, pos)?;
+        let offset = name_pos.to_byte_offset(text).ok()?;
+        let name: String = text[offset..]
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        if name.is_empty() {
+            return None;
+        }
+        (name_pos, active, name)
+    };
     let path = doc.path.clone();
-    let (name_pos, active) = call_context(&text, pos)?;
-    let offset = name_pos.to_byte_offset(&text).ok()?;
-    let name: String = text[offset..]
-        .chars()
-        .take_while(|c| c.is_alphanumeric() || *c == '_')
-        .collect();
-    if name.is_empty() {
-        return None;
-    }
     let analysis = doc.ensure_analysis()?;
     let lookup_pos = ShaderPosition::new(name_pos.line, name_pos.pos + name.chars().count() as u32);
-    let symbols = find_symbols_at(&analysis.symbols, &path, &name, lookup_pos);
+    let symbols = find_symbols_at(analysis, &path, &name, lookup_pos);
     let mut out: Vec<SignatureInformation> = Vec::new();
     let mut active_signature = 0u32;
     for symbol in &symbols {

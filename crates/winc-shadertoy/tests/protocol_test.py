@@ -14,7 +14,6 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "target", "debug", "winc-shadertoy")
-SHADERS = os.path.join(os.path.dirname(os.path.dirname(ROOT)), "experiments", "render-pipeline", "shaders")
 
 WAVE = """void mainImage(out vec4 fragColor, in vec2 fragCoord) {
     vec2 uv = (fragCoord - 0.5 * iResolution.xy) / iResolution.y;
@@ -753,6 +752,91 @@ void mainImage(out vec4 c, in vec2 p) {
         check("cubemap.missingFacesDiagnostic",
               "could not find all cubemap face files" in item.get("message", "") and item.get("start", {}).get("line") == 1
               and item.get("severity") == "error", str(item))
+        close_scene(doc_id, tab)
+
+        infinity_shader = """const float INF = 1.0 / 0.0;
+const float NEG_INF = -1.0 / 0.0;
+void mainImage(out vec4 c, in vec2 p) {
+    c = vec4(INF > 1e38 ? 1.0 : 0.0, NEG_INF < -1e38 ? 1.0 : 0.0, 0.0, 1.0);
+}
+"""
+        doc_id, tab, _ = open_scene(infinity_shader, "infinity.glsl")
+        inf_data, w, h = grab(tab, "p3_infinity.rgba", 130)
+        inf_pixel = pixel(inf_data, w, w // 2, h // 2)
+        check("shadertoy.infiniteLiterals", near(inf_pixel, (255, 255, 0), 4), str(inf_pixel))
+        close_scene(doc_id, tab)
+
+        # 纹理文件变化后重新加载；缺失纹理在文件补齐后恢复（错误结果不缓存）。
+        reload_shader = """#iChannel0 "reload.png"
+#iChannel0::MagFilter "Nearest"
+#iChannel0::MinFilter "Nearest"
+void mainImage(out vec4 c, in vec2 p) {
+    c = vec4(texture(iChannel0, p / iResolution.xy).rgb, 1.0);
+}
+"""
+        green = (0, 255, 0, 255)
+        red = (255, 0, 0, 255)
+        make_png(os.path.join(workdir, "reload.png"), 2, 2, [[green, green], [green, green]])
+        doc_id, tab, reload_path = open_scene(reload_shader, "reload_texture.glsl")
+        r0, w, h = grab(tab, "p3_reload0.rgba", 131)
+        check("texture.reloadsInitial", near(pixel(r0, w, w // 2, h // 2), (0, 255, 0), 6), str(pixel(r0, w, w // 2, h // 2)))
+        time.sleep(0.05)
+        make_png(os.path.join(workdir, "reload.png"), 2, 2, [[red, red], [red, red]])
+        winc.notify("winc/documentChanged", {"document": doc_id, "revision": 2, "modified": True, "text": reload_shader + "\n// reload\n"})
+        time.sleep(0.16)
+        r1, w, h = grab(tab, "p3_reload1.rgba", 132)
+        check("texture.reloadsWhenFileChanges", near(pixel(r1, w, w // 2, h // 2), (255, 0, 0), 6), str(pixel(r1, w, w // 2, h // 2)))
+        close_scene(doc_id, tab)
+
+        recover_shader = """#iChannel0 "recover.png"
+void mainImage(out vec4 c, in vec2 p) {
+    c = vec4(texture(iChannel0, p / iResolution.xy).rgb, 1.0);
+}
+"""
+        doc_id, tab, recover_path = open_scene(recover_shader, "recover_texture.glsl")
+        grab(tab, "p3_recover0.rgba", 133)
+        diag = winc.wait_for(
+            lambda m: m.get("method") == "winc/setDiagnostics"
+            and any(entry.get("path") == recover_path and entry.get("items") for entry in m["params"]["files"]),
+            timeout=1.0,
+        )
+        check("texture.missingReported", diag is not None, str(diag)[:120])
+        make_png(os.path.join(workdir, "recover.png"), 2, 2, [[green, green], [green, green]])
+        winc.notify("winc/documentChanged", {"document": doc_id, "revision": 2, "modified": True, "text": recover_shader + "\n// added texture\n"})
+        time.sleep(0.16)
+        r2, w, h = grab(tab, "p3_recover1.rgba", 134)
+        check("texture.missingRecoversWhenFileAppears", near(pixel(r2, w, w // 2, h // 2), (0, 255, 0), 6), str(pixel(r2, w, w // 2, h // 2)))
+        cleared = winc.wait_for(
+            lambda m: m.get("method") == "winc/setDiagnostics"
+            and any(entry.get("path") == recover_path and entry.get("items") == [] for entry in m["params"]["files"]),
+            timeout=0.5,
+        )
+        check("texture.missingDiagnosticCleared", cleared is not None, str(cleared)[:120])
+        close_scene(doc_id, tab)
+
+        # 编辑无关文档不应重编译当前预览场景。
+        unrelated_shader = "void mainImage(out vec4 c, in vec2 p) { c = vec4(0.0, 0.0, 1.0, 1.0); }\n"
+        doc_id, tab, page_path = open_scene(
+            "void mainImage(out vec4 c, in vec2 p) { c = vec4(iTime, 0.0, 0.0, 1.0); }\n",
+            "preview_page.glsl",
+        )
+        grab(tab, "p3_dep0.rgba", 135)
+        log_file = os.path.join(workdir, "host.log")
+        def compile_count():
+            if not os.path.exists(log_file):
+                return 0
+            return sum(1 for line in open(log_file) if "compiled pass=0" in line and "preview_page.glsl" in line)
+        before = compile_count()
+        winc.notify("winc/documentOpened", {
+            "document": 950, "revision": 1, "name": "unrelated.glsl", "path": None, "remote": None,
+            "language": "glsl", "readOnly": False, "modified": False, "text": unrelated_shader,
+        })
+        winc.notify("winc/documentChanged", {"document": 950, "revision": 2, "modified": True, "text": unrelated_shader + "// edit\n"})
+        time.sleep(0.16)
+        grab(tab, "p3_dep1.rgba", 136)
+        after = compile_count()
+        check("recompile.unrelatedDocumentIgnored", before >= 1 and after == before, f"before={before} after={after}")
+        winc.notify("winc/documentClosed", {"document": 950})
         close_scene(doc_id, tab)
 
         winc.notify("winc/pageClosed", {"page": "preview", "tab": 2})

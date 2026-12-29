@@ -32,6 +32,8 @@ struct DocRuntime {
     last_frame_at: Option<Instant>,
     /// 当前由本文档场景报告过诊断的文件（规范化绝对路径）。
     diagnosed: Vec<PathBuf>,
+    /// 上次构建场景引用到的文件（规范化绝对路径）。
+    dependencies: Vec<PathBuf>,
 }
 
 struct Page {
@@ -80,6 +82,7 @@ pub struct App {
     last_redraw_sent: Option<Instant>,
     overhead_ms: f64,
     input: InputState,
+    frame_buffer: Vec<u8>,
     stat_frames: u32,
     stat_since: Instant,
     stat_last_start: Option<Instant>,
@@ -105,6 +108,7 @@ impl App {
             last_redraw_sent: None,
             overhead_ms: DEFAULT_WINC_OVERHEAD_MS,
             input: InputState::new(),
+            frame_buffer: Vec::new(),
             stat_frames: 0,
             stat_since: Instant::now(),
             stat_last_start: None,
@@ -136,7 +140,7 @@ impl App {
             match message {
                 None => self.on_redraw_due(),
                 Some(message) => {
-                    if self.handle(&message) {
+                    if self.handle(message) {
                         break;
                     }
                 }
@@ -167,17 +171,24 @@ impl App {
     }
 
     /// 处理一条 Winc 消息，返回 `true` 表示退出。
-    fn handle(&mut self, message: &Value) -> bool {
-        let Some(method) = message.get("method").and_then(Value::as_str) else {
+    fn handle(&mut self, mut message: Value) -> bool {
+        let Some(method) = message
+            .get("method")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
             return false;
         };
-        let params = message.get("params").cloned().unwrap_or(Value::Null);
-        if let Some(id) = message.get("id") {
-            match method {
-                "winc/canvasFrame" => self.on_canvas_frame(id, &params),
+        let params = message
+            .get_mut("params")
+            .map(Value::take)
+            .unwrap_or(Value::Null);
+        if let Some(id) = message.get("id").cloned() {
+            match method.as_str() {
+                "winc/canvasFrame" => self.on_canvas_frame(&id, &params),
                 other => {
                     let _ = protocol::send(&protocol::error_response(
-                        id,
+                        &id,
                         -32601,
                         &format!("unsupported request: {other}"),
                     ));
@@ -185,7 +196,7 @@ impl App {
             }
             return false;
         }
-        match method {
+        match method.as_str() {
             "winc/initialize" => {
                 self.apply_settings(params.get("settings"));
                 log(&format!(
@@ -217,6 +228,7 @@ impl App {
                             frame_index: 0,
                             last_frame_at: None,
                             diagnosed: Vec::new(),
+                            dependencies: Vec::new(),
                         },
                     );
                     // 新打开的文档改由语言服务器提供静态诊断：撤下主进程之前对它的报告。
@@ -234,6 +246,14 @@ impl App {
                                 diagnostics::payload(&[report]),
                             ));
                         }
+                        // 依赖该文件的场景（缓冲区 / 顶点 / 包含文件）需要重新编译。
+                        let now = Instant::now();
+                        for (other_id, runtime) in self.docs.iter_mut() {
+                            if *other_id != id && runtime.dependencies.contains(&path) {
+                                runtime.dirty = true;
+                                runtime.last_change = now - DEBOUNCE;
+                            }
+                        }
                     }
                 }
             }
@@ -242,17 +262,37 @@ impl App {
                 if let Some(runtime) = self.docs.get_mut(&id) {
                     runtime.doc.apply_changed(&params);
                 }
-                // 任何文档都可能被其它着色器作为缓冲区 / 包含文件引用，一并重编译。
+                let changed_path = self
+                    .docs
+                    .get(&id)
+                    .and_then(|runtime| runtime.doc.path.as_ref())
+                    .map(|path| normalize_path(path));
+                // 只有被改动文档本身以及引用它的场景需要重编译。
                 let now = Instant::now();
-                for runtime in self.docs.values_mut() {
-                    runtime.dirty = true;
-                    runtime.last_change = now;
+                for (doc_id, runtime) in self.docs.iter_mut() {
+                    let affected = *doc_id == id
+                        || changed_path
+                            .as_ref()
+                            .is_some_and(|path| runtime.dependencies.contains(path));
+                    if affected {
+                        runtime.dirty = true;
+                        runtime.last_change = now;
+                    }
                 }
             }
             "winc/documentClosed" => {
                 let id = params.get("document").and_then(Value::as_u64).unwrap_or(0);
-                let closing = self.docs.get(&id).map(|runtime| runtime.diagnosed.clone());
-                if let Some(diagnosed) = closing {
+                let closing = self.docs.get(&id).map(|runtime| {
+                    (
+                        runtime.diagnosed.clone(),
+                        runtime
+                            .doc
+                            .path
+                            .as_ref()
+                            .map(|path| normalize_path(path)),
+                    )
+                });
+                if let Some((diagnosed, closing_path)) = closing {
                     if !diagnosed.is_empty() {
                         let files: Vec<FileReport> = diagnosed
                             .iter()
@@ -266,8 +306,13 @@ impl App {
                     self.docs.remove(&id);
                     let now = Instant::now();
                     for runtime in self.docs.values_mut() {
-                        runtime.dirty = true;
-                        runtime.last_change = now - DEBOUNCE;
+                        if closing_path
+                            .as_ref()
+                            .is_some_and(|path| runtime.dependencies.contains(path))
+                        {
+                            runtime.dirty = true;
+                            runtime.last_change = now - DEBOUNCE;
+                        }
                     }
                 }
             }
@@ -276,7 +321,16 @@ impl App {
             "winc/pageMoved" => {}
             "winc/pageClosed" => {
                 let tab = params.get("tab").and_then(Value::as_u64).unwrap_or(0);
-                self.pages.remove(&tab);
+                if let Some(page) = self.pages.remove(&tab)
+                    && !self.pages.values().any(|other| other.document == page.document)
+                    && let Some(runtime) = self.docs.get_mut(&page.document)
+                {
+                    // 不再有预览页引用该文档：释放渲染目标与管线，下次预览时重新编译。
+                    runtime.scene = None;
+                    runtime.dirty = true;
+                    runtime.last_change = Instant::now() - DEBOUNCE;
+                    runtime.last_frame_at = None;
+                }
                 if self.pages.is_empty() {
                     self.pending_redraw = None;
                 }
@@ -386,6 +440,7 @@ impl App {
             scene::build(&text, path.as_deref(), &resolver, &mut self.renderer)
         };
         let compiled = built.scene.is_some();
+        let dependencies = built.dependencies.clone();
         let mut files: Vec<FileReport> = Vec::new();
         let mut new_paths: Vec<PathBuf> = Vec::new();
         let mut problem_count = 0usize;
@@ -411,6 +466,7 @@ impl App {
         if let Some(runtime) = self.docs.get_mut(&doc_id) {
             runtime.dirty = false;
             runtime.diagnosed = new_paths;
+            runtime.dependencies = dependencies;
             if let Some(scene) = built.scene {
                 runtime.scene = Some(scene);
                 runtime.frame_index = 0;
@@ -439,11 +495,6 @@ impl App {
             }
         }
         let tab = params.get("tab").and_then(Value::as_u64).unwrap_or(0);
-        let canvas_id = params
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or(CANVAS_ID)
-            .to_owned();
         let Some(page_document) = self.pages.get(&tab).map(|page| page.document) else {
             let _ = protocol::send(&protocol::error_response(
                 id,
@@ -558,20 +609,25 @@ impl App {
             mouse_button,
             date: date_now(),
         };
-        let pixels = match self
+        let mut pixels = std::mem::take(&mut self.frame_buffer);
+        let rendered = match self
             .docs
             .get_mut(&page_document)
             .and_then(|runtime| runtime.scene.as_mut())
         {
-            Some(scene) => match self.renderer.render_scene(scene, width, height, &uniforms) {
-                Ok(pixels) => pixels,
-                Err(error) => {
-                    log(&format!("render failed: {error}"));
-                    vec![30, 30, 30, 255].repeat((width * height) as usize)
-                }
-            },
-            None => vec![30, 30, 30, 255].repeat((width * height) as usize),
+            Some(scene) => {
+                self.renderer
+                    .render_scene(scene, width, height, &uniforms, &mut pixels)
+            }
+            None => {
+                fill_fallback(&mut pixels, width, height);
+                Ok(())
+            }
         };
+        if let Err(error) = rendered {
+            log(&format!("render failed: {error}"));
+            fill_fallback(&mut pixels, width, height);
+        }
 
         let target = params.get("target");
         let token = target
@@ -596,7 +652,7 @@ impl App {
                 "bytes": bytes,
             }),
         ));
-        let _ = canvas_id;
+        self.frame_buffer = pixels;
         self.input.end_frame();
         self.stat_proc_ms += now.elapsed().as_secs_f64() * 1000.0;
         self.last_reply_at = Some(Instant::now());
@@ -613,6 +669,18 @@ impl App {
         } else {
             self.pending_redraw = None;
         }
+    }
+}
+
+/// 无场景或渲染失败时的深灰占位帧。
+fn fill_fallback(pixels: &mut Vec<u8>, width: u32, height: u32) {
+    let count = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    pixels.clear();
+    pixels.reserve(count);
+    for _ in 0..width.saturating_mul(height) {
+        pixels.extend_from_slice(&[30, 30, 30, 255]);
     }
 }
 

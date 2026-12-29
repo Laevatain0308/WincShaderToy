@@ -12,7 +12,8 @@ glslang → SPIR-V → wgpu 离屏渲染 GLSL，把 RGBA 帧写回 Winc 画布�
 `.winc-bin/winc-shadertoy`，由 [`scripts/dev-build.sh`](../../scripts/dev-build.sh) 构建并安装：
 
 ```bash
-./scripts/dev-build.sh debug    # 或 release
+./scripts/dev-build.sh debug    # 开发迭代
+./scripts/dev-build.sh release  # 真实 Winc 使用（编译/首帧/LSP 响应明显更快）
 ```
 
 `dev-build.sh` 同时构建 `crates/winc-shadertoy-glsl-lsp` 并复制到 `target/bin/winc-shadertoy-glsl-lsp`，
@@ -29,8 +30,7 @@ CLI：
 ```bash
 winc-shadertoy --version     # winc-shadertoy 0.1.0
 winc-shadertoy --selftest    # 无 Winc 环境下编译并渲染内置 shader（256²，t=0/1，10 帧均时）
-winc-shadertoy --selftest experiments/render-pipeline/shaders/wave.glsl
-winc-shadertoy --selftest some/phase2/demo.glsl   # 指令按文件所在目录解析
+winc-shadertoy --selftest path/to/shader.glsl     # 指令按文件所在目录解析
 ```
 
 ## 代码结构
@@ -95,7 +95,7 @@ winc-shadertoy --selftest some/phase2/demo.glsl   # 指令按文件所在目录�
 | 指令 | 说明 |
 | --- | --- |
 | `#include "path"` | 相对当前文件目录（支持 `file://` / `buf://` 前缀）；循环与缺失会报错；错误定位到包含文件或包含指令行。打开文档优先于磁盘内容，编辑缓冲区/包含文件会触发根文档重编译。 |
-| `#iChannelN "path"` | `N` 为 0..3。`.png` / `.jpg` / `.jpeg` 作为图片纹理（RGBA8，按 ShaderToy 约定上下翻转上传）；其它路径作为**缓冲区 pass**（另一个 GLSL 文件，按相同分辨率离屏渲染后供采样）；`"self"` / `"file://self"`（或指向自身文件的路径）为反馈乒乓：读取上一帧、写另一张纹理。 |
+| `#iChannelN "path"` | `N` 为 0..3。`.png` / `.jpg` / `.jpeg` 作为图片纹理（RGBA8，按 ShaderToy 约定上下翻转上传）；其它路径作为**缓冲区 pass**（另一个 GLSL 文件，按相同分辨率离屏渲染后供采样）；`"self"` / `"file://self"`（或指向自身文件的路径）为反馈乒乓：读取上一帧、写另一张纹理。图片缓存以 `(路径, mtime, 字节数, mip, cube)` 为键，源文件改动后重编译即重新解码，缺失/错误结果不缓存；缓存按 128 MiB 解码字节预算 LRU 淘汰。 |
 | `#iChannelN::MagFilter "Nearest"\|"Linear"` | 采样器放大过滤。 |
 | `#iChannelN::MinFilter "Nearest"\|"Linear"\|"NearestMipMapNearest"\|"NearestMipMapLinear"\|"LinearMipMapNearest"\|"LinearMipMapLinear"` | 缩小过滤；带 `MipMap` 时图片会生成完整 Mip 链。 |
 | `#iChannelN::WrapMode "Clamp"\|"Repeat"\|"Mirror"` | 采样器寻址模式。默认：图片 `Repeat`，缓冲区/反馈 `Clamp`。 |
@@ -177,6 +177,12 @@ Winc 是拉模型：插件发 `winc/redrawCanvas`，Winc 再以 `winc/canvasFram
 
 共享的测试环境上实测 60.0 ± 0.3 fps（见 `tests/results/host.log` 的 `fps stats`）。
 
+## 资源复用与重编译
+
+- 每个 pass 的 bind group 按通道引用的目标层缓存（反馈 pass 最多两份），不再每帧重建；所有 pass 与根 pass 回读记录在同一个 `CommandEncoder` 中一次提交；uniform 块就地打补丁上传，输出像素缓冲与回读映射通道复用喵。
+- 文档改动只把自身与依赖它的文档标脏（依赖来自上次构建的缓冲区、顶点着色器、`#include` 与纹理路径）；编辑无关文档不会触发当前预览重编译喵。
+- 预览页关闭且没有其它页面引用该文档时立即释放 Scene（管线、uniform 缓冲与全部 GPU 渲染目标），下次打开预览时重新编译喵。
+
 ## 设置项（`plugin.json` → `contributes.settings`）
 
 | 键 | 默认 | 范围 | 含义 |
@@ -188,8 +194,8 @@ Winc 是拉模型：插件发 `winc/redrawCanvas`，Winc 再以 `winc/canvasFram
 
 ```bash
 cd crates/winc-shadertoy
-cargo test                               # 27 个单元测试（指令解析/布局、预处理与包含映射、变换/varying/CubeMap/键盘、输入状态、诊断、文档增量）
-python3 tests/protocol_test.py           # 41 项协议级检查（FakeWinc 模拟 Winc 对端），debug/release 均可
+cargo test                               # 28 个单元测试（指令解析/布局、预处理与包含映射、变换/varying/CubeMap/键盘、输入状态、诊断、文档增量）
+python3 tests/protocol_test.py           # 48 项协议级检查（FakeWinc 模拟 Winc 对端），debug/release 均可
 python3 tests/protocol_test.py ../../target/release/winc-shadertoy
 ```
 
@@ -201,7 +207,7 @@ python3 tests/protocol_test.py ../../target/release/winc-shadertoy
 `#iUniform` std140 默认值、`#include` 渲染、图片纹理采样/翻转/`iChannelResolution`、多 pass
 链式依赖、`self` 反馈逐帧累积、`#iVertex` varying 与顶点翻转；Phase 3：`iMouse` 拖动/松开符号与
 `scale` 坐标换算、`iMouseButton` 右键、`#iKeyboard` 的按下/松开脉冲与切换、CubeMap 六面采样与
-缺面诊断；以及退出干净。
+缺面诊断；纹理文件变更后重新加载、缺失纹理补齐后恢复并清除诊断、编辑无关文档不触发重编译；以及退出干净。
 
 真实 Winc 端到端（macOS，`winc 0.4.0` 调试构建，隔离的 `HOME`）截图：
 

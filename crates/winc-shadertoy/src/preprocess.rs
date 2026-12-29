@@ -50,6 +50,8 @@ pub struct Preprocessed {
     pub vertex_origin: Option<LineOrigin>,
     /// 是否出现 `#iKeyboard`。
     pub keyboard: bool,
+    /// 展开过程中读取/引用的文件（`#include` 等），用于文档改动时的依赖判断。
+    pub included: Vec<PathBuf>,
     pub problems: Vec<LocatedProblem>,
 }
 
@@ -109,6 +111,7 @@ struct Expander<'a> {
     vertex: Option<PathBuf>,
     vertex_origin: Option<LineOrigin>,
     keyboard: bool,
+    included: Vec<PathBuf>,
     problems: Vec<LocatedProblem>,
     stack: Vec<PathBuf>,
 }
@@ -212,6 +215,7 @@ impl<'a> Expander<'a> {
                     );
                     return;
                 };
+                self.included.push(resolved.clone());
                 if self.stack.contains(&resolved) {
                     self.include_problem(origin, format!("include cycle: \"{path}\""));
                     return;
@@ -345,6 +349,7 @@ pub fn expand(
         vertex: None,
         vertex_origin: None,
         keyboard: false,
+        included: Vec::new(),
         problems: Vec::new(),
         stack: path.map(normalize_path).into_iter().collect(),
     };
@@ -357,6 +362,7 @@ pub fn expand(
         vertex: expander.vertex,
         vertex_origin: expander.vertex_origin,
         keyboard: expander.keyboard,
+        included: expander.included,
         problems: expander.problems,
     }
 }
@@ -386,6 +392,7 @@ mod tests {
         let text = "// header\n#include \"lib/common.glsl\"\nvoid mainImage(out vec4 c, in vec2 p) {\n    c = vec4(helper(p.x));\n}\n";
         let pre = expand(text, Some(root), &resolver, true);
         assert!(pre.problems.is_empty(), "{:?}", pre.problems);
+        assert_eq!(pre.included, vec![PathBuf::from("/work/lib/common.glsl")]);
         let body = pre.body();
         assert!(body.contains("float helper"));
         assert!(body.contains("void mainImage"));

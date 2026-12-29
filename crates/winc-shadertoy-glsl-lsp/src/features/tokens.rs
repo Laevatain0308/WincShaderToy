@@ -13,7 +13,6 @@ use crate::analysis::{
 
 pub fn semantic_tokens(doc: &mut Doc) -> SemanticTokens {
     let path = doc.path.clone();
-    let text = doc.text.clone();
     let empty = SemanticTokens {
         result_id: None,
         data: vec![],
@@ -21,6 +20,7 @@ pub fn semantic_tokens(doc: &mut Doc) -> SemanticTokens {
     let Some(analysis) = doc.ensure_analysis() else {
         return empty;
     };
+    let text = analysis.module.content.as_str();
     let mut declarations: HashMap<(u32, u32), (u32, u32)> = HashMap::new();
     for symbol in iter_symbols(&analysis.symbols) {
         if matches!(symbol.data, ShaderSymbolData::CallExpression { .. }) {
@@ -50,14 +50,14 @@ pub fn semantic_tokens(doc: &mut Doc) -> SemanticTokens {
         }
     }
     let mut tokens: Vec<(u32, u32, u32, u32, u32)> = Vec::new();
-    for_each_identifier(&analysis.module, &text, |word, start, end| {
+    for_each_identifier(&analysis.module, text, &analysis.line_index, |word, start, end, _| {
         let len = end.pos - start.pos;
         if let Some(&(ty, mods)) = declarations.get(&(start.line, start.pos)) {
             tokens.push((start.line, start.pos, len, ty, mods));
             return;
         }
         let lookup = ShaderPosition::new(start.line, end.pos);
-        let symbols = find_symbols_at(&analysis.symbols, &path, word, lookup);
+        let symbols = find_symbols_at(analysis, &path, word, lookup);
         if let Some(symbol) = symbols.first() {
             if let Some((ty, _)) = classify(symbol) {
                 tokens.push((start.line, start.pos, len, ty, 0));

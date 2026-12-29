@@ -95,14 +95,15 @@ fn main() {
     log("initialized");
 
     let mut docs: HashMap<Url, Doc> = HashMap::new();
-    for message in &connection.receiver {
+    while let Ok(message) = connection.receiver.recv() {
         match message {
-            Message::Request(request) => {
+            Message::Request(mut request) => {
                 if connection.handle_shutdown(&request).unwrap_or(false) {
                     break;
                 }
                 let started = std::time::Instant::now();
-                let result = handle_request(&mut docs, &request);
+                let params = std::mem::take(&mut request.params);
+                let result = handle_request(&mut docs, &request, params);
                 let ok = result.is_ok();
                 log(&format!(
                     "request {} -> ok={} ({:.1} ms)",
@@ -118,7 +119,10 @@ fn main() {
                     break;
                 }
             }
-            Message::Notification(notification) => handle_notification(&mut docs, &notification),
+            Message::Notification(mut notification) => {
+                let params = std::mem::take(&mut notification.params);
+                handle_notification(&mut docs, &notification, params);
+            }
             Message::Response(_) => {}
         }
     }
@@ -126,8 +130,11 @@ fn main() {
     log("END");
 }
 
-fn handle_notification(docs: &mut HashMap<Url, Doc>, notification: &Notification) {
-    let params = notification.params.clone();
+fn handle_notification(
+    docs: &mut HashMap<Url, Doc>,
+    notification: &Notification,
+    params: serde_json::Value,
+) {
     match notification.method.as_str() {
         "textDocument/didOpen" => {
             if let Ok(params) = serde_json::from_value::<DidOpenTextDocumentParams>(params) {
@@ -173,8 +180,8 @@ fn bad_params(error: serde_json::Error) -> (i32, String) {
 fn handle_request(
     docs: &mut HashMap<Url, Doc>,
     request: &Request,
+    params: serde_json::Value,
 ) -> Result<serde_json::Value, (i32, String)> {
-    let params = request.params.clone();
     let json = |value: serde_json::Value| Ok(value);
     match request.method.as_str() {
         "textDocument/diagnostic" => {

@@ -4,12 +4,14 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc;
+use std::time::UNIX_EPOCH;
 
 use crate::diagnostics::{GlslIssue, parse_glslang_log};
 use crate::directives::{Filter, Wrap};
+use crate::log::log;
 
 pub const CHANNELS: usize = 4;
 const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -70,6 +72,8 @@ pub struct LoadedTexture {
     pub view: Rc<wgpu::TextureView>,
     pub width: u32,
     pub height: u32,
+    /// 解码后占用的纹理字节数（含 Mip 链），用于缓存预算。
+    bytes: usize,
 }
 
 pub enum PassChannel {
@@ -88,13 +92,34 @@ pub enum PassChannel {
 
 pub struct ScenePass {
     pub program: Program,
-    /// uniform 块模板（基础字段占位 + 自定义 uniform 默认值）。
-    pub uniform_template: Vec<u8>,
+    /// uniform 块当前内容（初始为默认值，每帧就地打补丁后上传）。
+    uniform_bytes: Vec<u8>,
     /// 块内 `ch_time[4]` 的偏移。
     pub ch_time_offset: u32,
     pub channels: [PassChannel; CHANNELS],
     /// 任一通道引用自身（ping-pong 反馈）。
     pub feedback: bool,
+    /// 按各通道引用的目标层缓存 bind group（无反馈时只有一项，反馈时最多两项）。
+    bind_groups: HashMap<[u8; CHANNELS], Rc<wgpu::BindGroup>>,
+}
+
+impl ScenePass {
+    pub fn new(
+        program: Program,
+        uniform_bytes: Vec<u8>,
+        ch_time_offset: u32,
+        channels: [PassChannel; CHANNELS],
+        feedback: bool,
+    ) -> Self {
+        Self {
+            program,
+            uniform_bytes,
+            ch_time_offset,
+            channels,
+            feedback,
+            bind_groups: HashMap::new(),
+        }
+    }
 }
 
 struct TargetTexture {
@@ -150,6 +175,105 @@ struct LayoutEntry {
     layout: wgpu::PipelineLayout,
 }
 
+/// 图片缓存预算（解码后的纹理字节数，含 Mip 链）。
+const IMAGE_CACHE_BUDGET: usize = 128 * 1024 * 1024;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TextureKey {
+    path: PathBuf,
+    mipmaps: bool,
+    cube: bool,
+    /// 各源文件的 `(mtime 纳秒, 字节数)`，文件变化后键随之变化。
+    stamps: Vec<(u128, u64)>,
+}
+
+struct CachedTexture {
+    texture: LoadedTexture,
+    bytes: usize,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct ImageCache {
+    entries: HashMap<TextureKey, CachedTexture>,
+    bytes: usize,
+    clock: u64,
+}
+
+impl ImageCache {
+    fn get(&mut self, key: &TextureKey) -> Option<LoadedTexture> {
+        self.clock += 1;
+        let clock = self.clock;
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = clock;
+        Some(entry.texture.clone())
+    }
+
+    fn insert(&mut self, key: TextureKey, texture: LoadedTexture, budget: usize) {
+        let bytes = texture.bytes;
+        // 同一路径与选项的旧版本（源文件已变化）直接移除。
+        let stale: Vec<TextureKey> = self
+            .entries
+            .keys()
+            .filter(|existing| {
+                existing.path == key.path
+                    && existing.mipmaps == key.mipmaps
+                    && existing.cube == key.cube
+                    && existing.stamps != key.stamps
+            })
+            .cloned()
+            .collect();
+        for old in stale {
+            if let Some(entry) = self.entries.remove(&old) {
+                self.bytes = self.bytes.saturating_sub(entry.bytes);
+            }
+        }
+        if let Some(entry) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(entry.bytes);
+        }
+        // 单个纹理超过预算时只交给当前场景使用，不放进缓存。
+        if bytes > budget {
+            return;
+        }
+        while self.bytes + bytes > budget {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            if let Some(entry) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(entry.bytes);
+            }
+        }
+        self.clock += 1;
+        self.entries.insert(
+            key,
+            CachedTexture {
+                texture,
+                bytes,
+                last_used: self.clock,
+            },
+        );
+        self.bytes += bytes;
+    }
+}
+
+/// 返回一组文件的身份戳；任何一个无法读取元数据时返回 `None`（结果不缓存）。
+fn file_stamps(paths: &[PathBuf]) -> Option<Vec<(u128, u64)>> {
+    paths
+        .iter()
+        .map(|path| {
+            let metadata = std::fs::metadata(path).ok()?;
+            let modified = metadata.modified().ok()?;
+            let nanos = modified.duration_since(UNIX_EPOCH).ok()?.as_nanos();
+            Some((nanos, metadata.len()))
+        })
+        .collect()
+}
+
 pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -165,7 +289,9 @@ pub struct Renderer {
     keyboard_sampler: Rc<wgpu::Sampler>,
     default_sampler: Rc<wgpu::Sampler>,
     readback: Option<Readback>,
-    image_cache: HashMap<(std::path::PathBuf, bool, bool), Result<LoadedTexture, String>>,
+    image_cache: ImageCache,
+    map_tx: mpsc::Sender<Result<(), String>>,
+    map_rx: mpsc::Receiver<Result<(), String>>,
 }
 
 impl Renderer {
@@ -367,6 +493,7 @@ impl Renderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         }));
+        let (map_tx, map_rx) = mpsc::channel();
         Ok(Self {
             device,
             queue,
@@ -381,7 +508,9 @@ impl Renderer {
             keyboard_sampler,
             default_sampler,
             readback: None,
-            image_cache: HashMap::new(),
+            image_cache: ImageCache::default(),
+            map_tx,
+            map_rx,
         })
     }
 
@@ -447,38 +576,63 @@ impl Renderer {
     }
 
     /// 加载图片为 RGBA8 纹理（上下翻转以匹配 ShaderToy 的 uv 原点），按需生成 mip 链。
+    /// 源文件 mtime/大小变化会重新解码；错误结果不缓存，缓存按字节预算淘汰最久未用项。
     pub fn load_image(&mut self, path: &Path, min: Filter) -> Result<LoadedTexture, String> {
-        let key = (path.to_path_buf(), min.uses_mipmaps(), false);
-        if let Some(cached) = self.image_cache.get(&key) {
-            return cached.clone();
+        let key = file_stamps(&[path.to_path_buf()]).map(|stamps| TextureKey {
+            path: path.to_path_buf(),
+            mipmaps: min.uses_mipmaps(),
+            cube: false,
+            stamps,
+        });
+        if let Some(key) = &key
+            && let Some(cached) = self.image_cache.get(key)
+        {
+            return Ok(cached);
         }
-        let result = self.decode_image(path, min);
-        self.image_cache.insert(key, result.clone());
-        result
+        let texture = self.decode_image(path, min)?;
+        if let Some(key) = key {
+            self.image_cache
+                .insert(key, texture.clone(), IMAGE_CACHE_BUDGET);
+        }
+        Ok(texture)
     }
 
     /// 加载 CubeMap：路径含单个 `{}` 占位，依次尝试 `e/w/u/d/n/s`、`east/west/up/down/north/south`、
     /// `px/nx/py/ny/pz/nz`、`posx/negx/posy/negy/posz/negz` 六面文件。
     /// 面按 +X、-X、+Y、-Y、+Z、-Z 的顺序写入 6 层纹理。
     pub fn load_cubemap(&mut self, pattern: &Path, min: Filter) -> Result<LoadedTexture, String> {
-        let key = (pattern.to_path_buf(), min.uses_mipmaps(), true);
-        if let Some(cached) = self.image_cache.get(&key) {
-            return cached.clone();
-        }
-        let result = self.decode_cubemap(pattern, min);
-        self.image_cache.insert(key, result.clone());
-        result
-    }
-
-    fn decode_cubemap(&self, pattern: &Path, min: Filter) -> Result<LoadedTexture, String> {
-        let faces = cubemap_faces(pattern).ok_or_else(|| {
-            format!(
+        let Some(faces) = cubemap_faces(pattern) else {
+            return Err(format!(
                 "could not find all cubemap face files for \"{}\"",
                 pattern.display()
-            )
-        })?;
+            ));
+        };
+        let key = file_stamps(&faces.to_vec()).map(|stamps| TextureKey {
+            path: pattern.to_path_buf(),
+            mipmaps: min.uses_mipmaps(),
+            cube: true,
+            stamps,
+        });
+        if let Some(key) = &key
+            && let Some(cached) = self.image_cache.get(key)
+        {
+            return Ok(cached);
+        }
+        let texture = self.decode_cubemap(&faces, min)?;
+        if let Some(key) = key {
+            self.image_cache
+                .insert(key, texture.clone(), IMAGE_CACHE_BUDGET);
+        }
+        Ok(texture)
+    }
+
+    fn decode_cubemap(
+        &self,
+        faces: &[PathBuf; 6],
+        min: Filter,
+    ) -> Result<LoadedTexture, String> {
         let mut decoded = Vec::with_capacity(6);
-        for face in &faces {
+        for face in faces {
             decoded.push(decode_rgba(face)?);
         }
         let (width, height) = (decoded[0].0, decoded[0].1);
@@ -493,6 +647,11 @@ impl Renderer {
             .into_iter()
             .map(|(w, h, pixels)| mip_chain(w, h, pixels, levels))
             .collect();
+        let bytes = chains
+            .iter()
+            .flatten()
+            .map(|(w, h, _)| (*w as usize) * (*h as usize) * 4)
+            .sum();
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("shadertoy-cubemap"),
             size: wgpu::Extent3d {
@@ -545,6 +704,7 @@ impl Renderer {
             view,
             width,
             height,
+            bytes,
         })
     }
 
@@ -552,6 +712,10 @@ impl Renderer {
         let (width, height, flipped) = decode_rgba(path)?;
         let levels = mip_level_count(width, height, min.uses_mipmaps());
         let mips = mip_chain(width, height, flipped, levels);
+        let bytes = mips
+            .iter()
+            .map(|(w, h, _)| (*w as usize) * (*h as usize) * 4)
+            .sum();
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("shadertoy-image"),
             size: wgpu::Extent3d {
@@ -593,6 +757,7 @@ impl Renderer {
             view,
             width,
             height,
+            bytes,
         })
     }
 
@@ -688,6 +853,11 @@ impl Renderer {
             return;
         }
         let feedbacks: Vec<bool> = scene.passes.iter().map(|pass| pass.feedback).collect();
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("shadertoy-clear-targets"),
+            });
         for (index, feedback) in feedbacks.into_iter().enumerate() {
             let count = if feedback { 2 } else { 1 };
             let mut textures = Vec::with_capacity(count);
@@ -713,11 +883,6 @@ impl Renderer {
                 textures.push(TargetTexture { texture, view });
             }
             // 清成透明的黑色，保证反馈首帧与初始纹理的确定值。
-            let mut encoder = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("shadertoy-clear-targets"),
-                });
             for target in &textures {
                 let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("shadertoy-clear"),
@@ -736,38 +901,89 @@ impl Renderer {
                     multiview_mask: None,
                 });
             }
-            self.queue.submit(Some(encoder.finish()));
             scene.targets[index] = PassTargets {
                 feedback,
                 textures,
                 current: 0,
             };
+            // 目标纹理视图已更换，旧的 bind group 全部失效。
+            scene.passes[index].bind_groups.clear();
         }
+        self.queue.submit(Some(encoder.finish()));
         scene.target_size = Some((width, height));
     }
 
-    /// 渲染整个场景，返回紧排的 RGBA 像素（`width * height * 4` 字节，行 0 为画面顶部）。
+    /// 渲染整个场景，把紧排的 RGBA 像素（`width * height * 4` 字节，行 0 为画面顶部）
+    /// 写入 `out`（复用其容量）。
     pub fn render_scene(
         &mut self,
         scene: &mut Scene,
         width: u32,
         height: u32,
         frame: &FrameUniforms,
-    ) -> Result<Vec<u8>, String> {
+        out: &mut Vec<u8>,
+    ) -> Result<(), String> {
         let width = width.max(1);
         let height = height.max(1);
         self.ensure_targets(scene, width, height);
+        let bytes_per_row = (width * 4).div_ceil(256) * 256;
+        let need_readback = self.readback.as_ref().is_none_or(|readback| {
+            readback.width != width || readback.height != height
+        });
+        if need_readback {
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("shadertoy-readback"),
+                size: u64::from(bytes_per_row) * u64::from(height),
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.readback = Some(Readback {
+                width,
+                height,
+                buffer,
+            });
+        }
 
-        let order = scene.order.clone();
-        for &pass_id in &order {
+        // 所有 pass 与回读拷贝记录在同一个 encoder 里一次提交。
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("shadertoy-frame"),
+            });
+        for order_index in 0..scene.order.len() {
+            let pass_id = scene.order[order_index];
             let feedback = scene.targets[pass_id].feedback;
             let read_index = scene.targets[pass_id].current;
             let write_index = if feedback { 1 - read_index } else { 0 };
 
-            // 收集该 pass 四个通道的纹理视图与采样器。
-            let pass = &scene.passes[pass_id];
             let mut channel_resolutions = [[0.0f32; 3]; CHANNELS];
-            let bind_group = {
+            let mut key = [0u8; CHANNELS];
+            for channel in 0..CHANNELS {
+                match &scene.passes[pass_id].channels[channel] {
+                    PassChannel::None => {}
+                    PassChannel::Buffer { pass: dep, .. } => {
+                        let index = if *dep == pass_id {
+                            read_index
+                        } else {
+                            scene.targets[*dep].current
+                        };
+                        key[channel] = index as u8 + 1;
+                        channel_resolutions[channel] = [width as f32, height as f32, 1.0];
+                    }
+                    PassChannel::Image { texture, .. } => {
+                        channel_resolutions[channel] = [
+                            texture.width as f32,
+                            texture.height as f32,
+                            1.0,
+                        ];
+                    }
+                }
+            }
+
+            let bind_group = if let Some(group) = scene.passes[pass_id].bind_groups.get(&key) {
+                group.clone()
+            } else {
+                let pass = &scene.passes[pass_id];
                 let mut texture_refs: Vec<&wgpu::TextureView> = Vec::with_capacity(CHANNELS);
                 let mut sampler_refs: Vec<&wgpu::Sampler> = Vec::with_capacity(CHANNELS);
                 for channel in 0..CHANNELS {
@@ -790,24 +1006,18 @@ impl Renderer {
                             };
                             texture_refs.push(&dep_targets.textures[index].view);
                             sampler_refs.push(sampler);
-                            channel_resolutions[channel] =
-                                [width as f32, height as f32, 1.0];
                         }
                         PassChannel::Image { texture, sampler } => {
                             texture_refs.push(&texture.view);
                             sampler_refs.push(sampler);
-                            channel_resolutions[channel] = [
-                                texture.width as f32,
-                                texture.height as f32,
-                                1.0,
-                            ];
                         }
                     }
                 }
-                let mut entries = vec![wgpu::BindGroupEntry {
+                let mut entries = Vec::with_capacity(CHANNELS * 2 + 3);
+                entries.push(wgpu::BindGroupEntry {
                     binding: 0,
                     resource: pass.program.uniform_buffer.as_entire_binding(),
-                }];
+                });
                 for (channel, view) in texture_refs.iter().enumerate() {
                     entries.push(wgpu::BindGroupEntry {
                         binding: (channel + 1) as u32,
@@ -828,35 +1038,33 @@ impl Renderer {
                     binding: 10,
                     resource: wgpu::BindingResource::Sampler(&self.keyboard_sampler),
                 });
-                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                let group = Rc::new(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("shadertoy-pass-bind"),
                     layout: &pass.program.bgl,
                     entries: &entries,
-                })
+                }));
+                scene.passes[pass_id].bind_groups.insert(key, group.clone());
+                group
             };
 
-            // 填充并上传 uniform 块。
-            let mut uniforms = pass.uniform_template.clone();
-            patch_uniforms(
-                &mut uniforms,
-                width,
-                height,
-                frame,
-                &channel_resolutions,
-                pass.ch_time_offset,
-            );
-            self.queue
-                .write_buffer(&pass.program.uniform_buffer, 0, &uniforms);
-
-            let write_view = scene.targets[pass_id].textures[write_index]
-                .view
-                .clone();
-            let mut encoder = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("shadertoy-pass"),
-                });
+            // 就地填充 uniform 块并上传。
             {
+                let pass = &mut scene.passes[pass_id];
+                patch_uniforms(
+                    &mut pass.uniform_bytes,
+                    width,
+                    height,
+                    frame,
+                    &channel_resolutions,
+                    pass.ch_time_offset,
+                );
+                self.queue
+                    .write_buffer(&pass.program.uniform_buffer, 0, &pass.uniform_bytes);
+            }
+
+            let write_view = scene.targets[pass_id].textures[write_index].view.clone();
+            {
+                let program = &scene.passes[pass_id].program;
                 let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("shadertoy-pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -873,80 +1081,57 @@ impl Renderer {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                render_pass.set_pipeline(&scene.passes[pass_id].program.pipeline);
-                render_pass.set_bind_group(0, &bind_group, &[]);
+                render_pass.set_pipeline(&program.pipeline);
+                render_pass.set_bind_group(0, bind_group.as_ref(), &[]);
                 render_pass.draw(0..3, 0..1);
             }
-            self.queue.submit(Some(encoder.finish()));
-            drop(bind_group);
-
             if feedback {
-                let targets = &mut scene.targets[pass_id];
-                targets.current = write_index;
+                scene.targets[pass_id].current = write_index;
             }
         }
 
-        // 根 pass 的输出回读。
+        // 根 pass 的输出回读到同一个 buffer。
         let root = scene.root;
         let root_index = scene.targets[root].current;
-        let bytes_per_row = (width * 4).div_ceil(256) * 256;
-        let need_readback = self.readback.as_ref().is_none_or(|readback| {
-            readback.width != width || readback.height != height
-        });
-        if need_readback {
-            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("shadertoy-readback"),
-                size: u64::from(bytes_per_row) * u64::from(height),
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.readback = Some(Readback {
-                width,
-                height,
-                buffer,
-            });
-        }
-        let readback = self.readback.as_ref().expect("readback");
-        let root_texture = &scene.targets[root].textures[root_index].texture;
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("shadertoy-copy"),
-            });
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: root_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &readback.buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(bytes_per_row),
-                    rows_per_image: Some(height),
+        {
+            let root_texture = &scene.targets[root].textures[root_index].texture;
+            let readback = self.readback.as_ref().expect("readback");
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: root_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
                 },
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback.buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(bytes_per_row),
+                        rows_per_image: Some(height),
+                    },
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
         self.queue.submit(Some(encoder.finish()));
 
-        let (tx, rx) = mpsc::channel();
+        let readback = self.readback.as_ref().expect("readback");
+        let tx = self.map_tx.clone();
         readback
             .buffer
             .slice(..)
             .map_async(wgpu::MapMode::Read, move |result| {
-                let _ = tx.send(result);
+                let _ = tx.send(result.map_err(|error| error.to_string()));
             });
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-        rx.recv()
-            .map_err(|_| "map channel closed".to_owned())?
-            .map_err(|error| format!("map failed: {error}"))?;
+        self.map_rx
+            .recv()
+            .map_err(|_| "map channel closed".to_owned())??;
 
         let row_bytes = (width * 4) as usize;
         let mapped = readback
@@ -954,16 +1139,20 @@ impl Renderer {
             .slice(..)
             .get_mapped_range()
             .map_err(|error| format!("map range: {error}"))?;
-        let mut pixels = Vec::with_capacity(row_bytes * height as usize);
+        out.clear();
+        let total = row_bytes * height as usize;
+        if out.capacity() < total {
+            out.reserve_exact(total);
+        }
         // 上下翻转：渲染目标行 0 是 ShaderToy 的底部（fragCoord.y = 0），输出行 0 是画面顶部。
         for row in 0..height as usize {
             let source_row = height as usize - 1 - row;
             let start = source_row * bytes_per_row as usize;
-            pixels.extend_from_slice(&mapped[start..start + row_bytes]);
+            out.extend_from_slice(&mapped[start..start + row_bytes]);
         }
         drop(mapped);
         readback.buffer.unmap();
-        Ok(pixels)
+        Ok(())
     }
 }
 
@@ -1146,6 +1335,115 @@ fn compile_spirv(stage: Stage, source: &str) -> Result<Vec<u32>, ProgramError> {
     let shader = glslang::Shader::new(compiler, input)
         .parse()
         .map_err(|error| fail(error.to_string()))?;
-    shader.compile().map_err(|error| fail(error.to_string()))
+    let mut spirv = shader
+        .compile()
+        .map_err(|error| fail(error.to_string()))?;
+    let patched = sanitize_spirv(&mut spirv);
+    if patched > 0 {
+        log(&format!(
+            "replaced {patched} non-finite SPIR-V float literal(s)"
+        ));
+    }
+    Ok(spirv)
+}
+
+const SPIRV_MAGIC: u32 = 0x0723_0203;
+const OP_TYPE_FLOAT: u32 = 22;
+const OP_CONSTANT: u32 = 43;
+const OP_SPEC_CONSTANT: u32 = 50;
+
+/// naga 不接受 inf / NaN 浮点字面量，而 `const float INF = 1.0 / 0.0;` 会被 glslang 常量折叠成
+/// inf 常量。把 SPIR-V 中的非有限浮点常量替换为最大有限值（±inf）或 0（NaN）。
+fn sanitize_spirv(words: &mut [u32]) -> usize {
+    if words.len() < 5 || words[0] != SPIRV_MAGIC {
+        return 0;
+    }
+    let mut float_widths: HashMap<u32, u32> = HashMap::new();
+    let mut cursor = 5;
+    while cursor + 1 < words.len() {
+        let word_count = (words[cursor] >> 16) as usize;
+        let opcode = words[cursor] & 0xffff;
+        if word_count == 0 || cursor + word_count > words.len() {
+            break;
+        }
+        if opcode == OP_TYPE_FLOAT && word_count >= 3 {
+            float_widths.insert(words[cursor + 1], words[cursor + 2]);
+        }
+        cursor += word_count;
+    }
+    let mut patched = 0;
+    let mut cursor = 5;
+    while cursor + 1 < words.len() {
+        let word_count = (words[cursor] >> 16) as usize;
+        let opcode = words[cursor] & 0xffff;
+        if word_count == 0 || cursor + word_count > words.len() {
+            break;
+        }
+        if (opcode == OP_CONSTANT || opcode == OP_SPEC_CONSTANT) && word_count >= 4 {
+            match float_widths.get(&words[cursor + 1]).copied() {
+                Some(32) => {
+                    let bits = words[cursor + 3];
+                    if bits & 0x7f80_0000 == 0x7f80_0000 {
+                        let replacement = if bits & 0x007f_ffff != 0 {
+                            0.0f32.to_bits()
+                        } else if bits & 0x8000_0000 != 0 {
+                            (-f32::MAX).to_bits()
+                        } else {
+                            f32::MAX.to_bits()
+                        };
+                        words[cursor + 3] = replacement;
+                        patched += 1;
+                    }
+                }
+                Some(64) if word_count >= 5 => {
+                    let bits =
+                        (u64::from(words[cursor + 4]) << 32) | u64::from(words[cursor + 3]);
+                    if bits & 0x7ff0_0000_0000_0000 == 0x7ff0_0000_0000_0000 {
+                        let replacement = if bits & 0x000f_ffff_ffff_ffff != 0 {
+                            0.0f64.to_bits()
+                        } else if bits & 0x8000_0000_0000_0000 != 0 {
+                            (-f64::MAX).to_bits()
+                        } else {
+                            f64::MAX.to_bits()
+                        };
+                        words[cursor + 3] = replacement as u32;
+                        words[cursor + 4] = (replacement >> 32) as u32;
+                        patched += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        cursor += word_count;
+    }
+    patched
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn instruction(opcode: u32, operands: &[u32]) -> Vec<u32> {
+        let mut words = vec![((operands.len() + 1) as u32) << 16 | opcode];
+        words.extend_from_slice(operands);
+        words
+    }
+
+    #[test]
+    fn sanitizes_non_finite_float_constants() {
+        let mut spirv = vec![SPIRV_MAGIC, 0x0001_0000, 0, 8, 0];
+        spirv.extend(instruction(OP_TYPE_FLOAT, &[1, 32]));
+        spirv.extend(instruction(OP_CONSTANT, &[1, 2, 0x7f80_0000]));
+        spirv.extend(instruction(OP_CONSTANT, &[1, 3, 0xff80_0000]));
+        spirv.extend(instruction(OP_CONSTANT, &[1, 4, 0x7fc0_0000]));
+        spirv.extend(instruction(OP_CONSTANT, &[1, 5, 1.5f32.to_bits()]));
+        assert_eq!(sanitize_spirv(&mut spirv), 3);
+        assert!(spirv.contains(&f32::MAX.to_bits()));
+        assert!(spirv.contains(&(-f32::MAX).to_bits()));
+        assert!(spirv.contains(&1.5f32.to_bits()));
+        assert!(!spirv.contains(&0x7f80_0000));
+        assert!(!spirv.contains(&0xff80_0000));
+        assert!(!spirv.contains(&0x7fc0_0000));
+    }
 }
 

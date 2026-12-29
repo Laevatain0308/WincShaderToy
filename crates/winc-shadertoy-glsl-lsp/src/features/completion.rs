@@ -24,8 +24,7 @@ fn completion_kind(symbol: &ShaderSymbol) -> CompletionItemKind {
     }
 }
 
-fn completion_doc(symbol: &ShaderSymbol) -> Documentation {
-    let sig = symbol.format(language());
+fn completion_doc(symbol: &ShaderSymbol, sig: &str) -> Documentation {
     let mut value = format!("```glsl\n{sig}\n```");
     if let ShaderSymbolMode::Intrinsic(intrinsic) = &symbol.mode {
         if !intrinsic.description.is_empty() {
@@ -49,7 +48,7 @@ pub fn completion_item(symbol: &ShaderSymbol) -> CompletionItem {
         label: symbol.label.clone(),
         kind: Some(completion_kind(symbol)),
         detail: Some(detail),
-        documentation: Some(completion_doc(symbol)),
+        documentation: Some(completion_doc(symbol, &sig)),
         ..Default::default()
     }
 }
@@ -129,7 +128,7 @@ fn member_completions(doc: &mut Doc, pos: Position) -> Option<Vec<CompletionItem
     let path = doc.path.clone();
     let analysis = doc.ensure_analysis()?;
     let symbols = find_symbols_at(
-        &analysis.symbols,
+        analysis,
         &path,
         &base,
         ShaderPosition::new(pos.line, pos.character),

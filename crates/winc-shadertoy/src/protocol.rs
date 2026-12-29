@@ -10,16 +10,18 @@ pub fn spawn_reader() -> mpsc::Receiver<Value> {
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
         let mut reader = BufReader::new(stdin.lock());
+        let mut header = String::new();
+        let mut buf: Vec<u8> = Vec::new();
         loop {
             let mut length: Option<usize> = None;
             loop {
-                let mut line = String::new();
-                match reader.read_line(&mut line) {
+                header.clear();
+                match reader.read_line(&mut header) {
                     Ok(0) => return,
                     Ok(_) => {}
                     Err(_) => return,
                 }
-                let trimmed = line.trim();
+                let trimmed = header.trim();
                 if trimmed.is_empty() {
                     break;
                 }
@@ -30,7 +32,7 @@ pub fn spawn_reader() -> mpsc::Receiver<Value> {
                 }
             }
             let Some(length) = length else { continue };
-            let mut buf = vec![0u8; length];
+            buf.resize(length, 0);
             if reader.read_exact(&mut buf).is_err() {
                 return;
             }

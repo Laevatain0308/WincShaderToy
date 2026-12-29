@@ -123,22 +123,26 @@ fn selftest(paths: &[String]) -> i32 {
             failed += 1;
             continue;
         };
+        let mut first_pixels = Vec::new();
         let first = renderer.render_scene(
             &mut scene,
             256,
             256,
             &scene::simple_frame(0.0, 0.016, 0),
+            &mut first_pixels,
         );
+        let mut pixels = Vec::new();
         let second = renderer.render_scene(
             &mut scene,
             256,
             256,
             &scene::simple_frame(1.0, 0.016, 1),
+            &mut pixels,
         );
         match (first, second) {
-            (Ok(first), Ok(second)) => {
-                let (non_black, mean, hash) = stats(&second);
-                let (_, _, hash_first) = stats(&first);
+            (Ok(()), Ok(())) => {
+                let (non_black, mean, hash) = stats(&pixels);
+                let (_, _, hash_first) = stats(&first_pixels);
                 println!(
                     "[{name}] OK compile={compile_ms:.1}ms non_black={non_black:.3} mean={mean:.1?} time_changes={}",
                     hash != hash_first
@@ -150,6 +154,7 @@ fn selftest(paths: &[String]) -> i32 {
                         256,
                         256,
                         &scene::simple_frame(0.5, 0.016, frame + 2),
+                        &mut pixels,
                     );
                 }
                 println!(

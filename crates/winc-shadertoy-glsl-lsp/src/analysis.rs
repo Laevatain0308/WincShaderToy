@@ -56,9 +56,223 @@ pub struct Doc {
     pub analysis: Option<Analysis>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SymbolCategory {
+    Types,
+    Constants,
+    Variables,
+    CallExpression,
+    Functions,
+    Keywords,
+    Macros,
+    Includes,
+}
+
+const CATEGORY_ORDER: [SymbolCategory; 8] = [
+    SymbolCategory::Types,
+    SymbolCategory::Constants,
+    SymbolCategory::Variables,
+    SymbolCategory::CallExpression,
+    SymbolCategory::Functions,
+    SymbolCategory::Keywords,
+    SymbolCategory::Macros,
+    SymbolCategory::Includes,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SymbolRef {
+    category: SymbolCategory,
+    index: usize,
+}
+
+impl SymbolRef {
+    fn symbol<'a>(self, list: &'a ShaderSymbolList) -> &'a ShaderSymbol {
+        let slice = match self.category {
+            SymbolCategory::Types => &list.types,
+            SymbolCategory::Constants => &list.constants,
+            SymbolCategory::Variables => &list.variables,
+            SymbolCategory::CallExpression => &list.call_expression,
+            SymbolCategory::Functions => &list.functions,
+            SymbolCategory::Keywords => &list.keywords,
+            SymbolCategory::Macros => &list.macros,
+            SymbolCategory::Includes => &list.includes,
+        };
+        &slice[self.index]
+    }
+}
+
+/// 预计算的行起始字节偏移，避免每次标识符都从文件开头扫描（shader-sense 的
+/// `ShaderPosition::from_byte_offset` 每次都会从文件开头逐行计数）。
+pub struct LineIndex {
+    starts: Vec<usize>,
+}
+
+impl LineIndex {
+    pub fn new(text: &str) -> Self {
+        let mut starts = vec![0];
+        for (index, byte) in text.as_bytes().iter().enumerate() {
+            if *byte == b'\n' {
+                starts.push(index + 1);
+            }
+        }
+        Self { starts }
+    }
+
+    pub fn position(&self, text: &str, byte_offset: usize) -> Option<ShaderPosition> {
+        if byte_offset > text.len() || !text.is_char_boundary(byte_offset) {
+            return None;
+        }
+        let line = match self.starts.binary_search(&byte_offset) {
+            Ok(index) => index,
+            Err(index) => index.saturating_sub(1),
+        };
+        let start = *self.starts.get(line)?;
+        if start > byte_offset {
+            return None;
+        }
+        let column = text[start..byte_offset].chars().count() as u32;
+        Some(ShaderPosition::new(line as u32, column))
+    }
+}
+
 pub struct Analysis {
     pub module: ShaderModule,
     pub symbols: ShaderSymbolList,
+    pub line_index: LineIndex,
+    /// 标签 → 符号引用索引，避免每次查找都扫描全部内置与用户符号。
+    labels: HashMap<String, Vec<SymbolRef>>,
+    /// 当前文件声明位置 → 符号引用索引。
+    declarations: HashMap<(u32, u32), SymbolRef>,
+}
+
+impl Analysis {
+    pub fn symbol(&self, reference: SymbolRef) -> &ShaderSymbol {
+        reference.symbol(&self.symbols)
+    }
+
+    pub fn declaration_at(&self, line: u32, column: u32) -> Option<&ShaderSymbol> {
+        self.declarations
+            .get(&(line, column))
+            .map(|reference| self.symbol(*reference))
+    }
+}
+
+fn build_indices(
+    list: &ShaderSymbolList,
+    path: &Path,
+) -> (HashMap<String, Vec<SymbolRef>>, HashMap<(u32, u32), SymbolRef>) {
+    let mut labels: HashMap<String, Vec<SymbolRef>> = HashMap::new();
+    let mut declarations: HashMap<(u32, u32), SymbolRef> = HashMap::new();
+    for category in CATEGORY_ORDER {
+        let slice: &[ShaderSymbol] = match category {
+            SymbolCategory::Types => &list.types,
+            SymbolCategory::Constants => &list.constants,
+            SymbolCategory::Variables => &list.variables,
+            SymbolCategory::CallExpression => &list.call_expression,
+            SymbolCategory::Functions => &list.functions,
+            SymbolCategory::Keywords => &list.keywords,
+            SymbolCategory::Macros => &list.macros,
+            SymbolCategory::Includes => &list.includes,
+        };
+        for (index, symbol) in slice.iter().enumerate() {
+            let reference = SymbolRef { category, index };
+            if !symbol.is_transient() {
+                labels
+                    .entry(symbol.label.clone())
+                    .or_default()
+                    .push(reference);
+            }
+            if category == SymbolCategory::CallExpression {
+                continue;
+            }
+            if let ShaderSymbolMode::Runtime(runtime) = &symbol.mode
+                && runtime.file_path == path
+            {
+                declarations
+                    .entry((runtime.range.start.line, runtime.range.start.pos))
+                    .or_insert(reference);
+            }
+        }
+    }
+    (labels, declarations)
+}
+
+/// 与 shader-sense `is_symbol_defined_at` 相同的可见性规则。
+fn symbol_visible_at(
+    symbol: &ShaderSymbol,
+    file_path: &Path,
+    position: &ShaderPosition,
+    cursor_namespace: &[String],
+) -> bool {
+    if symbol.is_transient() {
+        return false;
+    }
+    match &symbol.mode {
+        ShaderSymbolMode::Intrinsic(_) | ShaderSymbolMode::RuntimeContext(_) => true,
+        ShaderSymbolMode::Runtime(runtime) => {
+            let mut namespace = cursor_namespace.iter();
+            let is_in_namespace = runtime
+                .scope_stack
+                .iter()
+                .filter_map(|scope| scope.namespace.as_ref())
+                .all(|scope_namespace| namespace.next() == Some(scope_namespace));
+            if !is_in_namespace {
+                return false;
+            }
+            if runtime.file_path.as_os_str() == file_path.as_os_str() {
+                let defined_before = if runtime.range.start.line == position.line {
+                    position.pos > runtime.range.start.pos
+                } else {
+                    position.line > runtime.range.start.line
+                };
+                defined_before
+                    && runtime
+                        .scope_stack
+                        .iter()
+                        .filter(|scope| scope.namespace.is_none())
+                        .all(|scope| {
+                            let start = (scope.range.start.line, scope.range.start.pos);
+                            let end = (scope.range.end.line, scope.range.end.pos);
+                            let at = (position.line, position.pos);
+                            at >= start && at <= end
+                        })
+            } else {
+                runtime
+                    .scope_stack
+                    .iter()
+                    .all(|scope| scope.namespace.is_some())
+            }
+        }
+    }
+}
+
+/// 按标签索引 + 作用域可见性查找符号，不扫描整个符号表。
+pub fn find_symbols_at<'a>(
+    analysis: &'a Analysis,
+    file_path: &Path,
+    label: &str,
+    position: ShaderPosition,
+) -> Vec<&'a ShaderSymbol> {
+    let Some(candidates) = analysis.labels.get(label) else {
+        return Vec::new();
+    };
+    let namespace = if analysis.symbols.namespaces.is_empty() {
+        Vec::new()
+    } else {
+        let file_pos = ShaderFilePosition::new(
+            file_path.to_path_buf(),
+            position.line,
+            position.pos,
+        );
+        analysis.symbols.as_ref().find_namespace_at(&file_pos)
+    };
+    candidates
+        .iter()
+        .filter_map(|reference| {
+            let symbol = analysis.symbol(*reference);
+            symbol_visible_at(symbol, file_path, &position, &namespace).then_some(symbol)
+        })
+        .collect()
 }
 
 impl Doc {
@@ -139,9 +353,14 @@ pub fn build_analysis(path: &Path, text: &str) -> Option<Analysis> {
         started.elapsed().as_secs_f64() * 1000.0,
         list.variables.len() + list.functions.len() + list.types.len()
     ));
+    let line_index = LineIndex::new(&module.content);
+    let (labels, declarations) = build_indices(&list, path);
     Some(Analysis {
         module,
         symbols: list,
+        line_index,
+        labels,
+        declarations,
     })
 }
 
@@ -256,20 +475,6 @@ pub fn word_info(module: &ShaderModule, pos: ShaderPosition) -> Option<(String, 
     Some((word.get_word().to_owned(), word.get_range().clone()))
 }
 
-pub fn find_symbols_at(
-    symbols: &ShaderSymbolList,
-    path: &Path,
-    label: &str,
-    pos: ShaderPosition,
-) -> Vec<ShaderSymbol> {
-    let file_pos = ShaderFilePosition::new(path.to_path_buf(), pos.line, pos.pos);
-    let list = symbols.as_ref();
-    list.find_symbols_at(label, &file_pos)
-        .into_iter()
-        .cloned()
-        .collect()
-}
-
 /// 遍历符号表各分类的符号。
 pub fn iter_symbols(symbols: &ShaderSymbolList) -> impl Iterator<Item = &ShaderSymbol> {
     symbols
@@ -291,20 +496,19 @@ pub fn symbol_at(
     pos: ShaderPosition,
 ) -> Option<(ShaderSymbol, ShaderRange)> {
     let (word, range) = word_info(&analysis.module, pos)?;
-    let decls = declarations(&analysis.symbols, path);
-    if let Some(symbol) = decls.get(&(range.start.line, range.start.pos)) {
-        return Some(((*symbol).clone(), range));
+    if let Some(symbol) = analysis.declaration_at(range.start.line, range.start.pos) {
+        return Some((symbol.clone(), range));
     }
     let lookup = ShaderPosition::new(range.start.line, range.end.pos);
-    let symbols = find_symbols_at(&analysis.symbols, path, &word, lookup);
+    let symbols = find_symbols_at(analysis, path, &word, lookup);
     let symbol = symbols
         .iter()
+        .copied()
         .find(|symbol| {
             matches!(&symbol.mode, ShaderSymbolMode::Runtime(runtime) if runtime.file_path == path)
         })
-        .or_else(|| symbols.first())?
-        .clone();
-    Some((symbol, range))
+        .or_else(|| symbols.first().copied())?;
+    Some((symbol.clone(), range))
 }
 
 /// 符号的身份：用户符号按声明位置，内置符号按名字。
@@ -334,41 +538,28 @@ pub fn key_of(symbol: &ShaderSymbol) -> Option<SymbolKey> {
     }
 }
 
-/// 声明位置到符号的索引。为 `Analysis` 缓存一份，避免每次请求重建。
-pub struct Declarations<'a> {
-    map: HashMap<(u32, u32), &'a ShaderSymbol>,
-}
-
-impl<'a> Declarations<'a> {
-    pub fn get(&self, key: &(u32, u32)) -> Option<&'a ShaderSymbol> {
-        self.map.get(key).copied()
+/// 不分配 `SymbolKey` 地判断符号是否就是 `target`。
+fn matches_target(symbol: &ShaderSymbol, target: &SymbolKey) -> bool {
+    match (&symbol.mode, target) {
+        (ShaderSymbolMode::Runtime(runtime), SymbolKey::User { path, line, col }) => {
+            !matches!(symbol.data, ShaderSymbolData::CallExpression { .. })
+                && runtime.file_path == *path
+                && runtime.range.start.line == *line
+                && runtime.range.start.pos == *col
+        }
+        (ShaderSymbolMode::Intrinsic(_) | ShaderSymbolMode::RuntimeContext(_), SymbolKey::Intrinsic { label }) => {
+            symbol.label == *label
+        }
+        _ => false,
     }
 }
 
-pub fn declarations<'a>(
-    symbols: &'a ShaderSymbolList,
-    path: &Path,
-) -> Declarations<'a> {
-    let mut map: HashMap<(u32, u32), &'a ShaderSymbol> = HashMap::new();
-    for symbol in iter_symbols(symbols) {
-        if matches!(symbol.data, ShaderSymbolData::CallExpression { .. }) {
-            continue;
-        }
-        if let ShaderSymbolMode::Runtime(runtime) = &symbol.mode {
-            if runtime.file_path == path {
-                map.entry((runtime.range.start.line, runtime.range.start.pos))
-                    .or_insert(symbol);
-            }
-        }
-    }
-    Declarations { map }
-}
-
-/// 遍历语法树中的标识符叶子节点，回调 (文本, 起止位置)。
+/// 遍历语法树中的标识符叶子节点，回调 (文本, 起止位置, 结束字节偏移)。
 pub fn for_each_identifier(
     module: &ShaderModule,
     text: &str,
-    mut visit: impl FnMut(&str, ShaderPosition, ShaderPosition),
+    line_index: &LineIndex,
+    mut visit: impl FnMut(&str, ShaderPosition, ShaderPosition, usize),
 ) {
     let root_id = module.tree.root_node().id();
     let mut cursor = module.tree.walk();
@@ -382,12 +573,13 @@ pub fn for_each_identifier(
             ) {
                 let range = node.byte_range();
                 if !range.is_empty() {
-                    if let (Ok(start), Ok(end)) = (
-                        ShaderPosition::from_byte_offset(text, range.start),
-                        ShaderPosition::from_byte_offset(text, range.end),
+                    let end_byte = range.end;
+                    if let (Some(start), Some(end)) = (
+                        line_index.position(text, range.start),
+                        line_index.position(text, end_byte),
                     ) {
                         if start.line == end.line && end.pos > start.pos {
-                            visit(&text[range], start, end);
+                            visit(&text[range], start, end, end_byte);
                         }
                     }
                 }
@@ -425,27 +617,27 @@ pub fn occurrences(
     path: &Path,
     target: &SymbolKey,
 ) -> Vec<Occurrence> {
-    let declarations = declarations(&analysis.symbols, path);
     let text = &analysis.module.content;
     let mut found: Vec<Occurrence> = Vec::new();
-    for_each_identifier(&analysis.module, text, |word, start, end| {
-        let range = ShaderRange::new(start.clone(), end.clone());
-        let declaration = declarations.get(&(start.line, start.pos)).is_some();
-        let key = if let Some(symbol) = declarations.get(&(start.line, start.pos)) {
-            key_of(symbol)
-        } else {
-            let mut lookup = start.clone();
-            lookup.pos = end.pos;
-            find_symbols_at(&analysis.symbols, path, word, lookup)
-                .first()
-                .and_then(key_of)
+    for_each_identifier(&analysis.module, text, &analysis.line_index, |word, start, end, end_byte| {
+        let declaration_symbol = analysis.declaration_at(start.line, start.pos);
+        let declaration = declaration_symbol.is_some();
+        let matches = match declaration_symbol {
+            Some(symbol) => matches_target(symbol, target),
+            None => {
+                let mut lookup = start.clone();
+                lookup.pos = end.pos;
+                find_symbols_at(analysis, path, word, lookup)
+                    .first()
+                    .is_some_and(|symbol| matches_target(symbol, target))
+            }
         };
-        if key.as_ref() != Some(target) {
+        if !matches {
             return;
         }
-        let write = declaration || is_assignment_target(text, &end);
+        let write = declaration || is_assignment_target(text, end_byte);
         found.push(Occurrence {
-            range,
+            range: ShaderRange::new(start, end),
             declaration,
             write,
         });
@@ -460,16 +652,35 @@ pub fn occurrences(
 }
 
 /// 标识符之后是否紧跟赋值号（`=` 而不是 `==`），视为写入。
-fn is_assignment_target(text: &str, end: &ShaderPosition) -> bool {
-    let Some(line) = text.lines().nth(end.line as usize) else {
+fn is_assignment_target(text: &str, end_byte: usize) -> bool {
+    let Some(rest) = text.get(end_byte..) else {
         return false;
     };
-    let rest: String = line.chars().skip(end.pos as usize).collect();
-    let rest = rest.trim_start();
-    rest.starts_with('=')
-        && !rest.starts_with("==")
+    let rest = rest.split('\n').next().unwrap_or("").trim_start();
+    (rest.starts_with('=') && !rest.starts_with("=="))
         || rest.starts_with("+=")
         || rest.starts_with("-=")
         || rest.starts_with("*=")
         || rest.starts_with("/=")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_index_maps_byte_offsets_to_line_and_char_column() {
+        let text = "alpha\nβeta\nx";
+        let index = LineIndex::new(text);
+        assert_eq!(index.position(text, 0), Some(ShaderPosition::new(0, 0)));
+        assert_eq!(index.position(text, 5), Some(ShaderPosition::new(0, 5)));
+        assert_eq!(index.position(text, 6), Some(ShaderPosition::new(1, 0)));
+        // β 占 2 个 UTF-8 字节，但列号按 Unicode 标量计。
+        assert_eq!(index.position(text, 8), Some(ShaderPosition::new(1, 1)));
+        assert_eq!(index.position(text, 11), Some(ShaderPosition::new(1, 4)));
+        assert_eq!(index.position(text, text.len()), Some(ShaderPosition::new(2, 1)));
+        assert_eq!(index.position(text, text.len() + 1), None);
+        // 落在 UTF-8 字符中间时返回 None。
+        assert_eq!(index.position(text, 7), None);
+    }
 }

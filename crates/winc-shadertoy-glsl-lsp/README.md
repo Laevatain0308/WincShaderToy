@@ -49,16 +49,16 @@ crates/winc-shadertoy-glsl-lsp/
 # 在 Winc 插件清单里声明（languageServers 命令须在 PATH 上，不能用 ${plugin:dir}）
 # { "language": "glsl", "command": "winc-shadertoy-glsl-lsp" }
 
-cargo test                     # 15 项单元测试（格式化、ShaderToy 指令预处理/包含展开/行号映射、main() 兼容注入、#iKeyboard/CubeMap 声明注入、顶点着色器识别）
+cargo test                     # 16 项单元测试（格式化、ShaderToy 指令预处理/包含展开/行号映射、行索引、main() 兼容注入、#iKeyboard/CubeMap 声明注入、顶点着色器识别）
 cargo build && python3 tests/protocol_test.py                 # 76 项协议检查（debug）
 cargo build --release && python3 tests/protocol_test.py target/release/winc-shadertoy-glsl-lsp
 ```
 
 设置 `GLSL_LSP_LOG=/path/to/log` 可记录请求与耗时（`tests/winc-plugin/plugin.json` 用它把日志写到 `/tmp`）。
 
-实测（Apple M5，release）：二进制 15.96 MB，release 构建 52 s（依赖已编译）；
-首次分析约 100–150 ms（tree-sitter 查询编译），热身后编辑重分析约 1.5 ms；glslang 首次校验约 25 ms、之后 1–2 ms；
-语义高亮/符号/折叠 < 1 ms；补全 340+ 项约 2–3 ms。Winc 端到端截图见 `tests/results/`。
+性能要点：`Analysis` 缓存预计算的行起始偏移（`LineIndex`）、按标签分组的符号索引与声明位置索引，`find_symbols_at` 只检查同名候选并按 shader-sense 的规则做作用域过滤，不再对每个标识符扫描整张符号表或从文件头计算行列；`occurrences`/重命名直接使用索引与字节偏移，无分配拼接源码切片；诊断复用 thread-local 的 glslang `Validator`，请求参数直接移动而非克隆整份 JSON 喵。
+
+实测（Apple M5，release，优化后）：二进制 15.98 MB；RayTracing.glsl（8.5 KB）首次诊断约 44–53 ms（含 glslang 初始化），热诊断 1.3 ms；`semanticTokens` 首次 27–29 ms、热 0.34 ms；rename/references/highlight 0.2 ms；completion（391 项）1.0 ms；编辑后诊断 1.37 ms、首次 semanticTokens 3.0 ms。80 KB 合成文件（900 个函数）`semanticTokens` 热 7.3 ms（优化前 242 ms）、rename 5.8 ms（优化前 243 ms）；每文档分析约占 1 MB RSS，LSP 常驻基线约 72 MB physical footprint。Winc 端到端截图见 `tests/results/`。
 
 ## 已知限制（对照 raczzalan.webgl-glsl-editor）
 

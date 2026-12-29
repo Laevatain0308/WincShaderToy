@@ -82,6 +82,7 @@ struct Planner<'a> {
     by_key: HashMap<PathBuf, usize>,
     problems: Problems,
     stack: Vec<PathBuf>,
+    references: Vec<PathBuf>,
 }
 
 impl<'a> Planner<'a> {
@@ -96,6 +97,18 @@ impl<'a> Planner<'a> {
         let pre = preprocess::expand(text, key.as_deref(), self.resolver, true);
         let features = Features::from_pre(&pre);
         let owner = key.as_deref();
+        if let Some(path) = &key {
+            self.references.push(path.clone());
+        }
+        self.references.extend(pre.included.iter().cloned());
+        if let Some(vertex) = &pre.vertex {
+            self.references.push(vertex.clone());
+        }
+        for decl in pre.channels.iter().flatten() {
+            if let ChannelSource::File(path) = &decl.source {
+                self.references.push(path.clone());
+            }
+        }
         // 根文档与打开在编辑器里的缓冲区/顶点文件由语言服务器提供静态诊断。
         let lsp_covers_pass = is_root
             || key
@@ -329,6 +342,25 @@ fn sampler_desc(settings: ChannelSettings, is_image: bool) -> SamplerDesc {
     }
 }
 
+/// 从 wgpu/naga 的多行错误链中取出一行可读的摘要。
+fn shader_error_message(message: &str) -> String {
+    let lines: Vec<&str> = message
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if let Some(primary) = lines
+        .iter()
+        .find(|line| line.contains("Shader validation error:"))
+    {
+        if let Some(detail) = lines.iter().find_map(|line| line.strip_prefix("= ")) {
+            return format!("{primary} ({detail})");
+        }
+        return (*primary).to_owned();
+    }
+    lines.first().copied().unwrap_or("shader error").to_owned()
+}
+
 fn texture_problem(problems: &mut Problems, plan: &PassPlan, channel: usize, message: String) {
     let problem = match &plan.origins[channel] {
         Some(origin) => {
@@ -355,6 +387,8 @@ pub struct BuiltScene {
     pub problems: BTreeMap<PathBuf, Vec<Problem>>,
     /// 没有路径的根文档的问题（无法通过 `winc/setDiagnostics` 发送）。
     pub unattached: Vec<Problem>,
+    /// 构建过程中引用到的文件（根文档、缓冲区、顶点、`#include`、纹理）。
+    pub dependencies: Vec<PathBuf>,
 }
 
 /// 构建根文档的场景。任何错误都会使 `scene` 为 `None`（调用方保留上一份有效场景）。
@@ -372,10 +406,14 @@ pub fn build(
         by_key: HashMap::new(),
         problems: Problems::default(),
         stack: root_key.clone().into_iter().collect(),
+        references: Vec::new(),
     };
     planner.discover(root_text, root_key, true);
     let plans = planner.plans;
     let mut problems = planner.problems;
+    let mut dependencies = planner.references;
+    dependencies.sort();
+    dependencies.dedup();
 
     let mut state = vec![0u8; plans.len()];
     let mut order = Vec::new();
@@ -440,7 +478,8 @@ pub fn build(
                 continue;
             }
             Err(ProgramError::Shader(message)) => {
-                let message = message.lines().next().unwrap_or("shader error").to_owned();
+                log(&format!("program error: {message}"));
+                let message = shader_error_message(&message);
                 problems.push_at_owner(plan.owner.as_deref(), single_problem(&message));
                 compiled.push(None);
                 continue;
@@ -499,13 +538,13 @@ pub fn build(
             compiled.push(None);
             continue;
         }
-        compiled.push(Some(ScenePass {
+        compiled.push(Some(ScenePass::new(
             program,
-            uniform_template: plan.fragment.uniform_defaults.clone(),
-            ch_time_offset: plan.fragment.ch_time_offset,
+            plan.fragment.uniform_defaults.clone(),
+            plan.fragment.ch_time_offset,
             channels,
-            feedback: plan.feedback,
-        }));
+            plan.feedback,
+        )));
     }
 
     let scene = if problems.has_error || compiled.iter().any(Option::is_none) {
@@ -519,6 +558,7 @@ pub fn build(
         scene,
         problems: problems.by_file,
         unattached: problems.unattached,
+        dependencies,
     }
 }
 

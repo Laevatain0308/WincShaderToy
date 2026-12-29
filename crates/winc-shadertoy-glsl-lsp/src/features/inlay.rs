@@ -30,7 +30,7 @@ pub fn inlay_hints(doc: &mut Doc, range: Range) -> Vec<InlayHint> {
         if relevant.is_empty() {
             continue;
         }
-        let functions = find_symbols_at(&analysis.symbols, &path, label, runtime.range.end.clone());
+        let functions = find_symbols_at(analysis, &path, label, runtime.range.end.clone());
         let Some(function) = functions
             .iter()
             .find(|function| matches!(function.data, ShaderSymbolData::Functions { .. }))
